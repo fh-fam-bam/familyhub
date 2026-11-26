@@ -184,3 +184,27 @@
 - **Fix:** an event with nobody picked but names in its title (like "Mommy & Daddy dinner") showed "Whole family" on the calendar and in the event pop-up. It now shows the named people there too, as the personal pages already did. The calendar's person filter and colour bar follow the same rule.
 - **Fix:** editing an event that came from a linked Google or Apple calendar saved the change as a second event with the same ID. The next calendar refresh brought the original back. The pop-up showed one version and the editor the other, and sync could keep sending the pair back and forth ("Sending changes…" forever). Edited imported events now keep their link and are marked as edited, so refreshes keep your version. Existing duplicates are merged automatically, and your edited version wins.
 - **New:** events just for the two parents (no kids) have their own purple colour and a "💜 Parents" tag, whether the parents are picked in the event or named in the title.
+
+## Family Hub NX
+
+### NX 1.0 – foundations (nothing on anyone's page looks different)
+- **Personal settings, one record per person per setting.** Theme, hidden sections, section order, look, layout, plus the parent-set limits (locks, age style, calendar names) are now saved as separate records (`nxp__<person>__<setting>`). Two people, or two devices, changing different settings at the same time no longer overwrite each other. The shared `prefs` record is still kept up to date, so older app versions keep working.
+- **One-time copy of existing settings** into the new records, on parent devices. It never replaces a record that already exists, so it's safe to run again and never puts older settings over newer ones.
+- **Who can change what** is checked by the database rules too:
+  - Parents can change anyone's settings.
+  - A kid account can change only its own theme, sections, order, look and layout.
+  - Locks, age style and calendar names stay parent-only.
+  - The wall tablet and the old shared kids login keep page choices on the device, as before.
+- **Display quality** (📱 This phone): Automatic, Lite, Standard or Enhanced, saved on that device. It replaces the old "Display effects" setting, and an earlier choice is respected. Automatic picks Lite on Fire tablets and Enhanced on iPhones and iPads. Wall tablets are always Lite. Lite is the existing lighter look. Standard and Enhanced look the same until later NX themes.
+- **Layout setting** for each person (Customize): Classic is the only layout in NX 1.0. Anything else falls back to Classic.
+- Version label is now "NX 1.0".
+
+### NX 1.0.1 – the notes between parents become parent-only (released together with NX 1.0)
+- **Privacy fix:** "Note to the other parent" and the automatic "Changed/Deleted: event…" notes were kept in a shared record that kid and wall accounts could read, and those devices kept a copy. They now live in their own parent-only record (`private/notes`). The database rules let only parent accounts read or write it. The wall tablet can't, even in parent mode.
+- **Safe move:**
+  - Both parent phones merge the notes by ID, so nothing is lost or doubled, even when both phones move them at the same time.
+  - The old shared record is blanked only after the parent-only record is confirmed to hold every note in it.
+  - The rules then refuse any content in the old shared record, so older app versions can't put the notes back.
+- **Clean-up on kid and wall devices:** when they open this version, they delete their stored copies: saved family data, the sync bookkeeping copy and the restore safety copy.
+- Notes between the two phones now arrive within about 20 seconds while the app is open.
+- Points history stays visible to kids. The approval-reversal records contain only points information, so nothing there needed hiding.

@@ -1449,7 +1449,7 @@ function saveAllTaskSettings(){
 document.addEventListener('input',function(e){var id=(e.target&&e.target.id)||'';if(id.indexOf('minutes-')===0||id.indexOf('points-')===0||id.indexOf('rp-')===0){var d=document.getElementById('taskdirty');if(d)d.textContent='Unsaved changes. Press Save all changes.';}});
 document.addEventListener('change',function(e){var id=(e.target&&e.target.id)||'';if(id.indexOf('timed-')===0||id.indexOf('rp-')===0){var d=document.getElementById('taskdirty');if(d)d.textContent='Unsaved changes. Press Save all changes.';}});
 /* ===== Device role, kiosk helpers and individual parent PINs ===== */
-var FH_BUILD="v40.11";
+var FH_BUILD="NX 1.0.1";
 var DEV_KEY="familyhub-device",unlockedBy="";
 function devLoad(){try{var r=JSON.parse(localStorage.getItem(DEV_KEY)||"null");if(r&&typeof r==="object")var tm=/^\d\d:\d\d$/;return {role:["parent","kids","wall"].indexOf(r.role)>=0?r.role:"parent",wake:r.wake!==false,home:r.home!==false,idleMin:[0,1,2,5,10,30].indexOf(r.idleMin)>=0?r.idleMin:2,dimOn:r.dimOn===true,dimFrom:tm.test(r.dimFrom||"")?r.dimFrom:"21:00",dimTo:tm.test(r.dimTo||"")?r.dimTo:"06:30",dimLvl:[30,50,65,80].indexOf(r.dimLvl)>=0?r.dimLvl:65};}catch(e){}return {role:"parent",wake:true,home:true,idleMin:2,dimOn:false,dimFrom:"21:00",dimTo:"06:30",dimLvl:65};}
 var dev=devLoad();
@@ -9286,6 +9286,232 @@ function evDedupe(){
   var ar=syncAfterRemote;syncAfterRemote=function(){try{evDedupe();}catch(e){}return ar.apply(this,arguments);};
 })();
 setTimeout(function(){try{if(evDedupe()){save();render();}}catch(e){}},1500);
+/* ===================== Family Hub NX 1.0: foundations =====================
+   Nothing on anyone's page looks different. This version adds the groundwork the next NX versions build on:
+   1. Personal settings are stored one record per person per setting (households/family/items/nxp__<personId>__<setting>)
+      instead of only inside the one shared "prefs" record. Two people (or two devices) changing different settings at the
+      same time no longer overwrite each other. The old "prefs" record is still kept up to date for older app versions.
+   2. A one-time, repeat-safe copy of everyone's existing page settings into those records (parent devices only; it never
+      replaces a record that already exists, so newer settings are never overwritten by older ones).
+   3. Device settings: Display quality (Automatic / Lite / Standard / Enhanced), saved on this device only.
+      Wall tablets always use Lite. Lite is the existing lighter look (no frosted glass).
+   4. A Layout setting per person. Classic is the only layout in NX 1.0; anything unknown falls back to Classic. */
+var NX_FIELDS={
+  theme:{who:"self",ok:function(v){return typeof v==="string"&&v.length<=20;}},
+  hide:{who:"self",ok:function(v){return Array.isArray(v)&&v.length<=40&&v.every(function(x){return typeof x==="string"&&x.length<=30;});}},
+  order:{who:"self",ok:function(v){return Array.isArray(v)&&v.length<=40&&v.every(function(x){return typeof x==="string"&&x.length<=30;});}},
+  look:{who:"self",ok:function(v){return typeof lookValid==="function"?lookValid(v):(!!v&&typeof v==="object");}},
+  layout:{who:"self",ok:function(v){return typeof v==="string"&&/^[a-z]{1,20}$/.test(v);}},
+  lock:{who:"parent",ok:function(v){return Array.isArray(v)&&v.length<=40&&v.every(function(x){return typeof x==="string"&&x.length<=30;});}},
+  age:{who:"parent",ok:function(v){return v==="young"||v==="older";}},
+  nick:{who:"parent",ok:function(v){return typeof v==="string"&&v.length<=200;}}
+};
+var NX_LEGACY=["theme","hide","order","look","lock","age","nick"];
+var NX_LAYOUTS=[["classic","Classic (the page you know)"]];
+var NX_PID_RE=/^[A-Za-z0-9-]{1,60}$/;
+function nxStore(){S.nxp=(S.nxp&&typeof S.nxp==="object"&&!Array.isArray(S.nxp))?S.nxp:{};return S.nxp;}
+function nxRec(pid,f){var m=nxStore()[pid];return m&&m[f]?m[f]:null;}
+function nxJs(v){try{return JSON.stringify(v===undefined?null:v);}catch(e){return "";}}
+function nxWho(){return (typeof statusWho==="function"?statusWho():"")||"device";}
+/* who may change which setting from this device (the database rules check the same thing) */
+function nxCanWrite(pid,f){
+  var d=NX_FIELDS[f];if(!d||!NX_PID_RE.test(pid))return false;
+  if(!sync.on||!sync.user)return true;              /* not syncing: saved on this device only */
+  if(syncRole()==="parent")return true;
+  if(typeof acctRole==="function"&&acctRole()==="kid")return d.who==="self"&&acct&&acct.personId===pid;
+  return false;                                      /* wall display and the old shared kids login: this device only */
+}
+function nxGet(pid,f,dflt){var r=nxRec(pid,f);if(r&&NX_FIELDS[f]&&NX_FIELDS[f].ok(r.v))return r.v;var pr=(S.prefs||{})[pid];if(pr&&pr[f]!==undefined)return pr[f];return dflt;}
+function nxLayout(pid){var v=nxGet(pid,"layout","classic");return NX_LAYOUTS.some(function(l){return l[0]===v;})?v:"classic";}
+/* put the per-setting records into the old prefs record so every existing screen keeps reading the same place */
+function nxOverlay(){
+  var m=nxStore(),ch=false;S.prefs=S.prefs||{};
+  Object.keys(m).forEach(function(pid){if(!person(pid))return;var rec=m[pid];
+    NX_LEGACY.forEach(function(f){var r=rec[f];if(!r||!NX_FIELDS[f].ok(r.v))return;
+      /* a wall or kids' device keeps its own page choices it cannot share (as before NX); parent-set ones always come through */
+      if(devRole()!=="parent"&&NX_FIELDS[f].who==="self"&&!nxCanWrite(pid,f)&&S.prefs[pid]&&S.prefs[pid][f]!==undefined)return;
+      var pr=S.prefs[pid]=S.prefs[pid]||{theme:"auto",hide:[]};
+      if(nxJs(pr[f])!==nxJs(r.v)){pr[f]=JSON.parse(JSON.stringify(r.v));ch=true;}});});
+  return ch;
+}
+/* after a change made on this device, record which settings changed */
+function nxCapture(){
+  var m=nxStore(),ch=false,now=new Date().toISOString(),by=nxWho();
+  Object.keys(S.prefs||{}).forEach(function(pid){var pr=S.prefs[pid];if(!pr||typeof pr!=="object"||!person(pid))return;
+    NX_LEGACY.forEach(function(f){if(pr[f]===undefined)return;var r=m[pid]&&m[pid][f];if(r&&nxJs(r.v)===nxJs(pr[f]))return;
+      if(!NX_FIELDS[f].ok(pr[f])||!nxCanWrite(pid,f))return;
+      m[pid]=m[pid]||{};m[pid][f]={v:JSON.parse(JSON.stringify(pr[f])),at:now,by:by};ch=true;});});
+  return ch;
+}
+function nxSet(pid,f,v){if(!NX_FIELDS[f]||!NX_FIELDS[f].ok(v)||!person(pid))return false;var m=nxStore();var r=m[pid]&&m[pid][f];if(r&&nxJs(r.v)===nxJs(v))return true;
+  if(!nxCanWrite(pid,f))return false;var snap=JSON.stringify(S);m[pid]=m[pid]||{};m[pid][f]={v:v,at:new Date().toISOString(),by:nxWho()};return commitOr(snap);}
+/* one-time copy of existing settings into their own records (parent devices; never replaces an existing record) */
+var nxMigrated=false;
+function nxMigrate(){
+  if(nxMigrated||devRole()!=="parent")return false;
+  if(sync.on&&sync.user&&!sync.ready)return false;
+  var m=nxStore(),ch=false;
+  Object.keys(S.prefs||{}).forEach(function(pid){var pr=S.prefs[pid];if(!pr||typeof pr!=="object"||!person(pid)||!NX_PID_RE.test(pid))return;
+    NX_LEGACY.forEach(function(f){if(pr[f]===undefined||(m[pid]&&m[pid][f])||!NX_FIELDS[f].ok(pr[f]))return;
+      m[pid]=m[pid]||{};m[pid][f]={v:JSON.parse(JSON.stringify(pr[f])),at:"1970-01-01T00:00:00.000Z",by:"migration"};ch=true;});});
+  nxMigrated=true;return ch;
+}
+/* ---- sync: the new "nxp" records ---- */
+(function(){
+  if(SYNC_COLLS.indexOf("nxp")<0)SYNC_COLLS.push("nxp");
+  if(SYNC_KID_COLLS.indexOf("nxp")<0)SYNC_KID_COLLS.push("nxp");
+  sync.known.nxp=sync.known.nxp||{};
+  try{var r=JSON.parse(localStorage.getItem(SYNC_KEY)||"null");if(r&&r.v===SYNC_V&&r.known&&r.known.nxp&&typeof r.known.nxp==="object")sync.known.nxp=r.known.nxp;}catch(e){}
+  var rk=syncResetKnown;syncResetKnown=function(){var x=rk.apply(this,arguments);sync.known.nxp={};return x;};
+  function idOf(pid,f){return pid+"__"+f;}
+  function parseId(id){var i=id.lastIndexOf("__");if(i<1)return null;var pid=id.slice(0,i),f=id.slice(i+2);if(!NX_PID_RE.test(pid)||!NX_FIELDS[f])return null;return {pid:pid,f:f};}
+  var sl=syncList,sa=syncApplyItem,sr=syncRemoveItem,sv=syncValidItem,sd=syncDiff;
+  syncList=function(c){
+    if(c!=="nxp")return sl.apply(this,arguments);
+    var m=nxStore(),out=[];Object.keys(m).forEach(function(pid){Object.keys(m[pid]||{}).forEach(function(f){var r=m[pid][f];if(!r||!NX_FIELDS[f])return;out.push({id:idOf(pid,f),p:pid,f:f,v:r.v,at:r.at,by:r.by});});});return out;
+  };
+  syncApplyItem=function(c,id,obj){
+    if(c!=="nxp")return sa.apply(this,arguments);
+    var q=parseId(id);if(!q)return;var m=nxStore();m[q.pid]=m[q.pid]||{};m[q.pid][q.f]={v:obj.v,at:obj.at,by:obj.by};
+  };
+  syncRemoveItem=function(c,id){if(c!=="nxp")return sr.apply(this,arguments);var q=parseId(id);if(q&&S.nxp&&S.nxp[q.pid])delete S.nxp[q.pid][q.f];};
+  syncValidItem=function(c,o,id){
+    if(c!=="nxp")return sv.apply(this,arguments);
+    var q=parseId(id);return !!(q&&o&&typeof o==="object"&&o.id===id&&o.p===q.pid&&o.f===q.f&&typeof o.at==="string"&&o.at.length<=40&&NX_FIELDS[q.f].ok(o.v)&&nxJs(o.v).length<=4000);
+  };
+  syncDiff=function(){return sd.apply(this,arguments).filter(function(j){
+    if(j.c!=="nxp")return true;if(j.del)return false;var q=parseId(j.id);return !!q&&nxCanWrite(q.pid,q.f);});};
+  /* settings made on this device become records; settings arriving from other devices go into the old prefs record */
+  var sas=window.syncAfterSave;window.syncAfterSave=function(){try{if(!sync.applying&&nxCapture()){sync.applying=true;try{save();}finally{sync.applying=false;}}}catch(e){}return sas?sas.apply(this,arguments):undefined;};
+  var ar=syncAfterRemote;syncAfterRemote=function(){try{nxOverlay();}catch(e){}return ar.apply(this,arguments);};
+  var od=syncOnDocs;syncOnDocs=function(){var r=od.apply(this,arguments);try{var a=nxOverlay(),b=nxMigrate();if(a||b){sync.applying=true;try{save();}finally{sync.applying=false;}syncSchedule(300);if(a&&typeof render==="function"&&!syncUiBusy())render();}}catch(e){}return r;};
+})();
+/* first run on this device: put any existing records in place, and record the current settings */
+setTimeout(function(){try{var a=nxOverlay(),b=(!sync.on||!sync.user)?nxMigrate():false;if(a||b){sync.applying=true;try{save();}finally{sync.applying=false;}if(a)render();}}catch(e){}},0);
+
+/* ---- device settings: Display quality ---- */
+var NX_DEV_KEY="familyhub-nx-device",NX_TIERS=[["lite","Lite"],["standard","Standard"],["enhanced","Enhanced"]];
+function nxDev(){try{var o=JSON.parse(localStorage.getItem(NX_DEV_KEY)||"{}");return o&&typeof o==="object"?o:{};}catch(e){return {};}}
+function nxDevSave(o){try{localStorage.setItem(NX_DEV_KEY,JSON.stringify(o));}catch(e){}}
+function nxIsWall(){return (typeof devRole==="function"&&devRole()==="wall")||!!(dev&&dev.role==="wall");}
+function nxDetectTier(){
+  var ua=navigator.userAgent||"",mem=Number(navigator.deviceMemory)||0,cores=Number(navigator.hardwareConcurrency)||0;
+  if(nxIsWall())return "lite";
+  if(/Silk|;\s*KF[A-Z0-9]{2,}[;)\s]/.test(ua))return "lite";
+  try{if(window.FHNative)return "lite";}catch(e){}
+  if(mem&&mem<=2)return "lite";
+  var ios=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&(navigator.maxTouchPoints||0)>1);
+  if(ios)return "enhanced";
+  if(mem>=8||cores>=8)return "enhanced";
+  return "standard";
+}
+function nxTier(){if(nxIsWall())return "lite";var o=nxDev().tier;if(o==="lite"||o==="standard"||o==="enhanced")return o;
+  var legacy="";try{legacy=localStorage.getItem("familyhub-lite")||"";}catch(e){}if(legacy==="lite")return "lite";
+  var d=nxDetectTier();if(legacy==="full"&&d==="lite")return "standard";return d;}
+(function(){var al=applyLite;applyLite=function(){var t=nxTier(),h=document.documentElement,has=/(^| )lite( |$)/.test(h.className);
+  if(t==="lite"&&!has)h.className=(h.className?h.className+" ":"")+"lite";if(t!=="lite"&&has)h.className=h.className.replace(/(^| )lite( |$)/g," ").replace(/^ +| +$/g,"");
+  h.setAttribute("data-tier",t);};
+  displayFxHtml=function(){var o=nxDev().tier||"auto",det=nxDetectTier(),wall=nxIsWall(),nm={lite:"Lite",standard:"Standard",enhanced:"Enhanced"};
+    return "<h2>Display quality</h2><div class='card'><label for='nxtier'>How rich the look is on this device</label><select id='nxtier'"+(wall?" disabled":"")+"><option value='auto'"+(o==="auto"?" selected":"")+">Automatic (this device: "+nm[det]+")</option>"+NX_TIERS.map(function(t){return "<option value='"+t[0]+"'"+(o===t[0]?" selected":"")+">"+t[1]+"</option>";}).join("")+"</select>"+
+      "<p class='note'>"+(wall?"Wall tablets always use Lite, so they stay quick.":"Lite is the lighter look for slower tablets. Standard and Enhanced look the same today; later NX themes add more on Enhanced.")+" Now using: <b>"+nm[nxTier()]+"</b>. Saved on this device only.</p></div>";};
+  applyLite();})();
+document.addEventListener("change",function(e){var t=e.target;if(!t)return;
+  if(t.id==="nxtier"){var o=nxDev();if(t.value==="auto")delete o.tier;else o.tier=t.value;nxDevSave(o);try{localStorage.removeItem("familyhub-lite");}catch(x){}applyLite();render();e.stopImmediatePropagation();}
+  if(t.id==="cust-nxlayout"&&person(pid)){nxSet(pid,"layout",t.value);render();e.stopImmediatePropagation();}
+},true);
+/* ---- per-person Layout setting (Classic only in NX 1.0) ---- */
+(function(){var ch=custHtml;custHtml=function(p){var h=ch.apply(this,arguments);if(!p||p.pet)return h;var cur=nxLayout(p.id),can=nxCanWrite(p.id,"layout");
+  var f="<h3>Layout</h3><label for='cust-nxlayout'>Page layout</label><select id='cust-nxlayout'"+(can?"":" disabled")+">"+NX_LAYOUTS.map(function(l){return "<option value='"+l[0]+"'"+(cur===l[0]?" selected":"")+">"+esc(l[1])+"</option>";}).join("")+"</select><p class='note'>More layouts (My Day, What’s Next, Combined) come in a later Family Hub NX update. Classic always stays available.</p>";
+  var k=h.lastIndexOf("</section>");return k<0?h+f:h.slice(0,k)+f+h.slice(k);};})();
+/* ===================== Family Hub NX 1.0.1: parent notes become parent-only =====================
+   Before: the notes between parents ("Note to the other parent", and the automatic "Changed/Deleted: event…" notes) were
+   kept in a shared settings record (items/cfg__blob_parentNotes) that kid and wall accounts could read, and every device
+   kept a copy.
+   Now:
+   1. The notes live in their own parent-only record, households/family/private/notes. The database rules let only
+      parent accounts read or write it (the wall tablet in parent mode cannot read it either).
+   2. Both parents' phones merge the notes by id (nothing lost or doubled, even when both phones move them at once).
+   3. Only after the parent-only record is confirmed to hold every note does a parent phone blank the old shared record
+      (deleted, with no content). The rules then refuse any other content there, so older app versions cannot put
+      the notes back.
+   4. Kid and wall devices delete the copies they had stored (saved family data, the sync bookkeeping copy and the
+      "restore" safety copy) when they run this version. */
+(function(){var i=SYNC_BLOBS.indexOf("parentNotes");if(i>=0)SYNC_BLOBS.splice(i,1);})();
+var PN_STORE="familyhub-pnsync",pn={busy:false,t:null,has:false,last:0,remote:"",ids:{}};
+(function(){try{var o=JSON.parse(localStorage.getItem(PN_STORE)||"null");if(o&&typeof o==="object"){pn.has=!!o.has;pn.remote=typeof o.remote==="string"?o.remote:"";}}catch(e){}})();
+function pnSave(){try{localStorage.setItem(PN_STORE,JSON.stringify({has:pn.has,remote:pn.remote}));}catch(e){}}
+function pnValid(n){return !!n&&typeof n==="object"&&typeof n.id==="string"&&/^[A-Za-z0-9_-]{1,100}$/.test(n.id)&&typeof n.text==="string"&&n.text.length<=300&&typeof n.at==="string"&&n.at.length<=40&&typeof n.ack==="boolean"&&(n.from===undefined||typeof n.from==="string");}
+function pnList(v){return Array.isArray(v)?v.filter(pnValid):[];}
+function pnMerge(a,b){
+  var m={};pnList(a).concat(pnList(b)).forEach(function(n){var o=m[n.id];if(!o){m[n.id]=JSON.parse(JSON.stringify(n));return;}if(n.ack&&!o.ack){o.ack=true;if(n.ackAt)o.ackAt=n.ackAt;}});
+  var l=Object.keys(m).map(function(k){return m[k];}).sort(function(x,y){return x.at<y.at?-1:x.at>y.at?1:(x.id<y.id?-1:x.id>y.id?1:0);});
+  while(l.length>60){var i=-1;for(var j=0;j<l.length;j++)if(l[j].ack){i=j;break;}l.splice(i>=0?i:0,1);}
+  return l;
+}
+function pnJs(l){return JSON.stringify(pnList(l));}
+/* a real parent device (not a kid or wall device, and not the wall tablet in parent mode) */
+function pnParentDevice(){
+  var ar=typeof acctRole==="function"?acctRole():"";if(ar==="display"||ar==="kid")return false;
+  if(!dev||dev.role!=="parent")return false;if(typeof kidsAcct==="function"&&kidsAcct())return false;return true;
+}
+/* kid and wall devices: remove every stored copy of the notes */
+function pnCleanLocal(){
+  if(pnParentDevice())return false;var ch=false;
+  if(S.parentNotes!==undefined){delete S.parentNotes;ch=true;}
+  try{var kc=sync.known&&sync.known.cfg&&sync.known.cfg.blob_parentNotes;if(kc&&kc.json){kc.json=null;syncStore();}}catch(e){}
+  try{var lr=localStorage.getItem("familyhub-local-restore");if(lr&&lr.indexOf("parentNotes")>=0){var o=JSON.parse(lr);if(o&&typeof o==="object"){var tgt=o.state&&typeof o.state==="object"?o.state:o;delete tgt.parentNotes;delete o.parentNotes;localStorage.setItem("familyhub-local-restore",JSON.stringify(o));}}}catch(e){}
+  if(ch){sync.applying=true;try{save();}finally{sync.applying=false;}}
+  return ch;
+}
+/* ---- the parent-only record ---- */
+function pnPath(){return "households/family/private/notes";}
+function pnReq(method,url,body){return sync.adapter.token().then(function(t){return fetch(url,{method:method,headers:{Authorization:"Bearer "+t,"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined}).then(function(r){return r.text().then(function(x){var j=null;try{j=JSON.parse(x);}catch(e){}return {status:r.status,json:j};});});});}
+function pnGet(){return pnReq("GET",FS_ROOT+"/"+pnPath()).then(function(r){
+  if(r.status===404)return {notes:null,rev:0,ut:null};
+  if(r.status!==200||!r.json||!r.json.fields)throw new Error("notes "+r.status);
+  var f=r.json.fields,o=null;try{o=JSON.parse(f.json&&f.json.stringValue||"null");}catch(e){}
+  return {notes:o&&Array.isArray(o.notes)?pnList(o.notes):[],rev:f.rev&&f.rev.integerValue!==undefined?parseInt(f.rev.integerValue,10):0,ut:r.json.updateTime||null};});}
+function pnPut(list,rev,ut){
+  var nr=rev+1,w={update:{name:"projects/"+FH_CLOUD_CONFIG.projectId+"/databases/(default)/documents/"+pnPath(),fields:{json:{stringValue:JSON.stringify({notes:list})},rev:{integerValue:String(nr)}}},currentDocument:ut?{updateTime:ut}:{exists:false}};
+  return pnReq("POST",FS_ROOT+":commit",{writes:[w]}).then(function(r){return r.status===200;});
+}
+function pnSchedule(ms){clearTimeout(pn.t);pn.t=setTimeout(function(){pn.t=null;pnStep();},ms||300);}
+function pnStep(){
+  if(pn.busy||!sync.on||!sync.user||!sync.ready||!sync.adapter||!sync.adapter.token||!pnParentDevice())return;
+  pn.busy=true;
+  pnGet().then(function(g){
+    var local=pnList(S.parentNotes),merged=pnMerge(g.notes||[],local),mj=JSON.stringify(merged);
+    if(mj!==pnJs(local)){S.parentNotes=merged;sync.applying=true;try{save();}finally{sync.applying=false;}if(view==="par"||view==="review"){try{render();}catch(e){}}}
+    if(g.notes===null||mj!==JSON.stringify(g.notes)){
+      return pnPut(merged,g.rev,g.ut).then(function(ok){pn.busy=false;if(ok){pn.has=true;pn.remote=mj;pnSave();pnScrub();}else pnSchedule(1500);});
+    }
+    pn.busy=false;pn.has=true;pn.remote=mj;pn.last=Date.now();pnSave();pnScrub();
+  }).catch(function(){pn.busy=false;pnSchedule(15000);});
+}
+/* blank the old shared record, but only once every note in it is safely in the parent-only record */
+function pnScrub(){
+  if(!pn.has||!pnParentDevice()||!sync.adapter)return;
+  var kn=sync.known.cfg&&sync.known.cfg.blob_parentNotes;if(!kn||kn.deleted)return;
+  var old=[];try{var o=JSON.parse(kn.json||"null");old=o&&Array.isArray(o.v)?o.v:[];}catch(e){}
+  var have={};try{JSON.parse(pn.remote||"[]").forEach(function(n){have[n.id]=1;});}catch(e){}
+  if(!pnList(old).every(function(n){return have[n.id];})){S.parentNotes=pnMerge(S.parentNotes,old);sync.applying=true;try{save();}finally{sync.applying=false;}pnSchedule(300);return;}
+  if(sync.busy){pnSchedule(3000);return;}
+  sync.adapter.put("cfg","blob_parentNotes",kn.rev,"",true,"").then(function(r){
+    if(r&&r.ok){sync.known.cfg.blob_parentNotes={rev:r.rev,json:null,deleted:true,st:""};syncStore();}
+    else if(r&&r.remote){syncApplyDoc("cfg","blob_parentNotes",r.remote);pnSchedule(500);}
+  },function(){pnSchedule(30000);});
+}
+/* ---- wiring ---- */
+(function(){
+  var sv=syncValidItem;syncValidItem=function(c,o,id){if(c==="cfg"&&id==="blob_parentNotes")return pnParentDevice()&&!!o&&o.id===id&&Array.isArray(o.v);return sv.apply(this,arguments);};
+  var sa=syncApplyItem;syncApplyItem=function(c,id,obj){if(c==="cfg"&&id==="blob_parentNotes"){if(pnParentDevice()){S.parentNotes=pnMerge(S.parentNotes,obj&&obj.v);pnSchedule(500);}return;}return sa.apply(this,arguments);};
+  var sas=window.syncAfterSave,lastJ=null;window.syncAfterSave=function(){try{var j=pnJs(S.parentNotes);if(!sync.applying&&lastJ!==null&&j!==lastJ&&pnParentDevice())pnSchedule(300);lastJ=j;}catch(e){}return sas?sas.apply(this,arguments):undefined;};
+  var od=syncOnDocs;syncOnDocs=function(){var r=od.apply(this,arguments);try{if(pnParentDevice()){if(!pn.has||Date.now()-pn.last>20000)pnSchedule(800);else pnScrub();}else pnCleanLocal();}catch(e){}return r;};
+  var drs=devRoleSync;devRoleSync=function(){var r=drs.apply(this,arguments);try{pnCleanLocal();}catch(e){}return r;};
+  setInterval(function(){try{if(!document.hidden&&pnParentDevice())pnSchedule(10);}catch(e){}},20000);
+  document.addEventListener("visibilitychange",function(){if(!document.hidden){try{if(pnParentDevice())pnSchedule(200);}catch(e){}}});
+})();
+setTimeout(function(){try{if(pnCleanLocal())render();}catch(e){}},0);
 window.FH_READY=true;
 </script>
 
