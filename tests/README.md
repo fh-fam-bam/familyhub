@@ -14,3 +14,19 @@ Runs the old v38.25 app and the current app in a headless browser (Playwright) a
 ```
 npx firebase emulators:exec --only firestore --project family-hub-e8690 "node tests/e2e-care.test.js"
 ```
+
+## Privacy check (NX 1.0)
+
+Shows, for each kind of account, which shared settings records it can read directly from the database.
+
+```
+npx firebase emulators:exec --only firestore --project demo-fh "node tests/privacy.test.js"
+```
+
+## Parent notes move (NX 1.0.1)
+
+Runs the old v40.11 app (taken from git commit d689bc4) and the current app against the emulator, following the deployment order: old devices cache the notes; the new rules go live; both parent phones update at once (with the first blanking attempt interrupted); kid, wall and an offline kids device update; a stale old parent phone reconnects; direct database reads; and a rollback to v40.11 code with the new rules kept.
+
+```
+npx firebase emulators:exec --only firestore --project family-hub-e8690 "node tests/e2e-notes.test.js"
+```
